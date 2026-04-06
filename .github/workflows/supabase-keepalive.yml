@@ -2,129 +2,460 @@ name: Supabase Keep Alive (All Projects)
 
 on:
   schedule:
-    - cron: "0 3 */2 * *" # every 2 days at 03:00 UTC
+    - cron: "17 */12 * * *" # every 12 hours at minute 17 UTC
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
-      - name: Ping all Supabase projects
-        id: ping
+      - name: Keep Supabase projects active
+        id: keepalive
         uses: actions/github-script@v7
         env:
           PROJECTS_JSON: ${{ secrets.PROJECTS_JSON }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_ACCESS_TOKENS_JSON: ${{ secrets.SUPABASE_ACCESS_TOKENS_JSON }}
         with:
           script: |
             const raw = process.env.PROJECTS_JSON || "[]";
+            const defaultManagementToken = (process.env.SUPABASE_ACCESS_TOKEN || "").trim();
+            const tokenMapRaw = process.env.SUPABASE_ACCESS_TOKENS_JSON || "{}";
+            const managementApiBase = "https://api.supabase.com/v1";
+            const defaultPingPath = "/rest/v1/keepalive?select=id&limit=1";
+            const pingRetries = 2;
+            const pingRetryBaseDelayMs = 2000;
+            const pingTimeoutMs = 20000;
+            const managementTimeoutMs = 20000;
+            const restoreWaitTimeoutMs = 12 * 60 * 1000;
+            const restorePollIntervalMs = 20000;
+            const interProjectDelayMs = 750;
+
+            function sleep(ms) {
+              return new Promise((resolve) => setTimeout(resolve, ms));
+            }
+
+            function truncate(value, maxLength = 200) {
+              const text = String(value || "");
+              return text.length <= maxLength ? text : `${text.slice(0, maxLength)}...`;
+            }
+
+            function sanitizeTokenMap(input) {
+              if (!input || typeof input !== "object" || Array.isArray(input)) {
+                throw new Error("SUPABASE_ACCESS_TOKENS_JSON must be a JSON object");
+              }
+
+              return Object.fromEntries(
+                Object.entries(input)
+                  .map(([key, value]) => [String(key).trim(), String(value || "").trim()])
+                  .filter(([key, value]) => key && value)
+              );
+            }
+
+            async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+              const controller = new AbortController();
+              const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+              try {
+                return await fetch(url, { ...options, signal: controller.signal });
+              } finally {
+                clearTimeout(timeout);
+              }
+            }
+
+            function normalizeProject(project, index) {
+              if (!project || typeof project !== "object" || Array.isArray(project)) {
+                throw new Error(`Project at index ${index} must be an object`);
+              }
+
+              const name = String(project.name || `project-${index + 1}`).trim();
+              const url = String(project.url || "").trim().replace(/\/+$/, "");
+              const anon = String(project.anon || "").trim();
+              const ref = String(project.ref || "").trim();
+              const pingPath = String(project.ping_path || defaultPingPath).trim();
+              const pingMethod = String(project.ping_method || "GET").trim().toUpperCase();
+              const tokenKey = String(project.token_key || project.management_token_key || "").trim();
+
+              if (!url) {
+                throw new Error(`${name}: missing url`);
+              }
+
+              if (!/^https?:\/\//i.test(url)) {
+                throw new Error(`${name}: url must start with http:// or https://`);
+              }
+
+              if (!anon) {
+                throw new Error(`${name}: missing anon`);
+              }
+
+              if (!pingPath) {
+                throw new Error(`${name}: missing ping_path`);
+              }
+
+              if (!["GET", "POST", "HEAD"].includes(pingMethod)) {
+                throw new Error(`${name}: ping_method must be GET, POST, or HEAD`);
+              }
+
+              return {
+                name,
+                url,
+                anon,
+                ref,
+                ping_path: pingPath,
+                ping_method: pingMethod,
+                ping_body: project.ping_body,
+                token_key: tokenKey,
+              };
+            }
+
+            function buildPingRequest(project) {
+              const url = /^https?:\/\//i.test(project.ping_path)
+                ? project.ping_path
+                : new URL(project.ping_path, `${project.url}/`).toString();
+
+              const headers = {
+                apikey: project.anon,
+                Authorization: `Bearer ${project.anon}`,
+                Accept: "application/json",
+              };
+
+              const options = {
+                method: project.ping_method,
+                headers,
+              };
+
+              if (project.ping_method === "POST") {
+                headers["Content-Type"] = "application/json";
+                options.body = JSON.stringify(project.ping_body ?? {});
+              }
+
+              return { url, options };
+            }
+
+            function isRetryableStatus(status) {
+              return [408, 425, 429, 500, 502, 503, 504].includes(status);
+            }
+
+            async function pingProject(project) {
+              const request = buildPingRequest(project);
+
+              for (let attempt = 1; attempt <= pingRetries + 1; attempt++) {
+                try {
+                  const response = await fetchWithTimeout(request.url, request.options, pingTimeoutMs);
+                  const body = request.options.method === "HEAD"
+                    ? ""
+                    : truncate(await response.text(), 200);
+
+                  const result = {
+                    ok: response.status < 400,
+                    status: response.status,
+                    body,
+                    attempt,
+                    url: request.url,
+                    method: request.options.method,
+                  };
+
+                  if (!result.ok) {
+                    if (isRetryableStatus(result.status) && attempt <= pingRetries) {
+                      const delay = pingRetryBaseDelayMs * attempt;
+                      core.warning(
+                        `${project.name}: ping attempt ${attempt} returned ${result.status}. Retrying in ${delay}ms.`
+                      );
+                      await sleep(delay);
+                      continue;
+                    }
+
+                    return result;
+                  }
+
+                  return result;
+                } catch (error) {
+                  if (attempt <= pingRetries) {
+                    const delay = pingRetryBaseDelayMs * attempt;
+                    core.warning(
+                      `${project.name}: ping attempt ${attempt} failed (${error.message}). Retrying in ${delay}ms.`
+                    );
+                    await sleep(delay);
+                    continue;
+                  }
+
+                  return {
+                    ok: false,
+                    error: error.message,
+                    attempt,
+                    url: request.url,
+                    method: request.options.method,
+                  };
+                }
+              }
+
+              return {
+                ok: false,
+                error: "Unknown ping failure",
+                attempt: pingRetries + 1,
+              };
+            }
+
+            function getManagementTokenForProject(project, tokenMap) {
+              if (project.token_key) {
+                return tokenMap[project.token_key] || "";
+              }
+
+              return defaultManagementToken;
+            }
+
+            async function getProjectDetails(project, managementToken) {
+              const response = await fetchWithTimeout(
+                `${managementApiBase}/projects/${project.ref}`,
+                {
+                  headers: {
+                    Authorization: `Bearer ${managementToken}`,
+                    Accept: "application/json",
+                  },
+                },
+                managementTimeoutMs
+              );
+
+              const rawBody = await response.text();
+              const body = truncate(rawBody, 400);
+
+              if (!response.ok) {
+                throw new Error(`Management API returned ${response.status}${body ? `: ${body}` : ""}`);
+              }
+
+              try {
+                return JSON.parse(rawBody);
+              } catch (error) {
+                throw new Error(`Management API returned invalid JSON: ${error.message}`);
+              }
+            }
+
+            function projectStatus(details) {
+              return String(details?.status || "UNKNOWN").toUpperCase();
+            }
+
+            function isInactiveStatus(status) {
+              return status.includes("INACTIVE") || status.includes("PAUSED");
+            }
+
+            function isRestoringStatus(status) {
+              return status.includes("RESTOR");
+            }
+
+            async function restoreProject(project, managementToken) {
+              const response = await fetchWithTimeout(
+                `${managementApiBase}/projects/${project.ref}/restore`,
+                {
+                  method: "POST",
+                  headers: {
+                    Authorization: `Bearer ${managementToken}`,
+                    Accept: "application/json",
+                  },
+                },
+                managementTimeoutMs
+              );
+
+              const body = truncate(await response.text(), 400);
+
+              if (!response.ok) {
+                throw new Error(`Restore API returned ${response.status}${body ? `: ${body}` : ""}`);
+              }
+            }
+
+            async function waitForProjectReady(project, managementToken) {
+              const deadline = Date.now() + restoreWaitTimeoutMs;
+
+              while (Date.now() < deadline) {
+                const details = await getProjectDetails(project, managementToken);
+                const status = projectStatus(details);
+
+                if (!isInactiveStatus(status) && !isRestoringStatus(status)) {
+                  return status;
+                }
+
+                core.info(`${project.name}: current status is ${status}; waiting for readiness.`);
+                await sleep(restorePollIntervalMs);
+              }
+
+              throw new Error(
+                `Timed out after ${Math.round(restoreWaitTimeoutMs / 60000)} minutes waiting for restore`
+              );
+            }
+
+            function formatPingResult(result) {
+              if (!result) {
+                return "no ping result";
+              }
+
+              if (result.error) {
+                return `ERROR ${result.error}`;
+              }
+
+              if (result.status !== undefined) {
+                return `${result.status}${result.body ? ` ${result.body}` : ""}`;
+              }
+
+              return "unknown ping result";
+            }
+
+            let parsedProjects;
+            let managementTokenMap;
+
+            try {
+              parsedProjects = JSON.parse(raw);
+            } catch (error) {
+              core.setFailed(`PROJECTS_JSON is not valid JSON: ${error.message}`);
+              return;
+            }
+
+            try {
+              managementTokenMap = sanitizeTokenMap(JSON.parse(tokenMapRaw || "{}"));
+            } catch (error) {
+              core.setFailed(`SUPABASE_ACCESS_TOKENS_JSON is not valid JSON: ${error.message}`);
+              return;
+            }
+
+            if (!Array.isArray(parsedProjects) || parsedProjects.length === 0) {
+              core.setFailed("PROJECTS_JSON must be a non-empty JSON array.");
+              return;
+            }
+
             let projects;
 
             try {
-              projects = JSON.parse(raw);
-            } catch (e) {
-              core.setFailed(`PROJECTS_JSON is not valid JSON: ${e.message}`);
+              projects = parsedProjects.map((project, index) => normalizeProject(project, index));
+            } catch (error) {
+              core.setFailed(`Invalid PROJECTS_JSON entry: ${error.message}`);
               return;
             }
 
-            if (!Array.isArray(projects) || projects.length === 0) {
-              core.setFailed("No projects found in PROJECTS_JSON");
-              return;
+            core.info(`Found ${projects.length} project(s) to keep active.`);
+            core.info(`Default ping path is ${defaultPingPath}.`);
+
+            if (!defaultManagementToken && Object.keys(managementTokenMap).length === 0) {
+              core.warning(
+                "No management token secret is configured. Inactive projects cannot be restored automatically."
+              );
             }
 
-            console.log(`📊 Found ${projects.length} project(s) to ping\n`);
-
-            async function ping(p, retries = 2) {
-              if (!p || !p.url || !p.anon) {
-                throw new Error("Missing url or anon key");
-              }
-
-              const name = p.name || "unnamed";
-              const base = String(p.url).replace(/\/+$/, "");
-              const endpoint = `${base}/rest/v1/`;
-
-              for (let attempt = 0; attempt <= retries; attempt++) {
-                let timeout;
-                try {
-                  const controller = new AbortController();
-                  timeout = setTimeout(() => controller.abort(), 15000);
-
-                  const res = await fetch(endpoint, {
-                    signal: controller.signal,
-                    headers: {
-                      apikey: p.anon,
-                      Authorization: `Bearer ${p.anon}`,
-                      Accept: "application/json",
-                    },
-                  });
-
-                  clearTimeout(timeout);
-                  const text = await res.text();
-
-                  return {
-                    name,
-                    status: res.status,
-                    body: text.slice(0, 200),
-                    success: res.status < 400,
-                    attempt: attempt + 1,
-                  };
-                } catch (e) {
-                  if (timeout) clearTimeout(timeout);
-
-                  if (attempt < retries) {
-                    const delay = 2000 * (attempt + 1);
-                    console.log(`  ⚠️  Attempt ${attempt + 1} failed for ${name}, retrying in ${delay}ms...`);
-                    await new Promise((r) => setTimeout(r, delay));
-                  } else {
-                    throw e;
-                  }
-                }
-              }
-            }
-
-            let failed = 0;
             let succeeded = 0;
+            let failed = 0;
+            let restored = 0;
             const failedProjects = [];
+            const failedDetails = [];
 
-            for (let i = 0; i < projects.length; i++) {
-              const p = projects[i];
+            for (let index = 0; index < projects.length; index++) {
+              const project = projects[index];
+              const result = {
+                name: project.name,
+                notes: [],
+              };
+              const projectManagementToken = getManagementTokenForProject(project, managementTokenMap);
 
-              try {
-                const r = await ping(p);
+              core.info(`Checking ${project.name}...`);
 
-                if (r.success) {
-                  succeeded++;
-                  console.log(`✅ ${r.name}: ${r.status}${r.attempt > 1 ? ` (attempt ${r.attempt})` : ""}`);
-                } else {
-                  failed++;
-                  failedProjects.push(r.name);
-                  console.log(`❌ ${r.name}: ${r.status}`);
-                  console.log(`   Response: ${r.body}`);
+              let ping = await pingProject(project);
+              result.initial_ping = ping;
+
+              if (!ping.ok) {
+                core.warning(`${project.name}: initial ping failed (${formatPingResult(ping)}).`);
+
+                if (projectManagementToken && project.ref) {
+                  try {
+                    const details = await getProjectDetails(project, projectManagementToken);
+                    const statusBefore = projectStatus(details);
+                    result.status_before = statusBefore;
+
+                    if (isInactiveStatus(statusBefore)) {
+                      core.warning(`${project.name}: project status is ${statusBefore}; restoring.`);
+                      await restoreProject(project, projectManagementToken);
+                      restored++;
+                      result.restored = true;
+                      result.status_after = await waitForProjectReady(project, projectManagementToken);
+                      ping = await pingProject(project);
+                      result.final_ping = ping;
+                    } else if (isRestoringStatus(statusBefore)) {
+                      core.warning(`${project.name}: project is already restoring; waiting.`);
+                      result.waited_for_restore = true;
+                      result.status_after = await waitForProjectReady(project, projectManagementToken);
+                      ping = await pingProject(project);
+                      result.final_ping = ping;
+                    } else {
+                      result.notes.push(`management status ${statusBefore}`);
+                    }
+                  } catch (error) {
+                    result.management_error = error.message;
+                  }
+                } else if (!projectManagementToken) {
+                  if (project.token_key) {
+                    result.notes.push(`auto-restore unavailable: missing token for token_key=${project.token_key}`);
+                  } else {
+                    result.notes.push("auto-restore unavailable: missing SUPABASE_ACCESS_TOKEN");
+                  }
+                } else if (!project.ref) {
+                  result.notes.push("auto-restore unavailable: missing ref");
                 }
-              } catch (e) {
-                failed++;
-                const name = p?.name || "unnamed";
-                failedProjects.push(name);
-                console.log(`❌ ${name}: ERROR - ${e.message}`);
               }
 
-              // Small delay between projects to avoid rate limiting
-              if (i < projects.length - 1) {
-                await new Promise((r) => setTimeout(r, 500));
+              if (ping.ok) {
+                succeeded++;
+                const finalAttempt = ping.attempt > 1 ? ` after attempt ${ping.attempt}` : "";
+                const restoreNote = result.restored ? " (restored first)" : "";
+                core.info(`${project.name}: OK (${ping.status})${finalAttempt}${restoreNote}.`);
+              } else {
+                failed++;
+                failedProjects.push(project.name);
+
+                const failureParts = [`${project.name}: ${formatPingResult(ping)}`];
+
+                if (result.status_before) {
+                  failureParts.push(`status_before=${result.status_before}`);
+                }
+
+                if (result.status_after) {
+                  failureParts.push(`status_after=${result.status_after}`);
+                }
+
+                if (result.management_error) {
+                  failureParts.push(`management_error=${result.management_error}`);
+                }
+
+                if (result.notes.length > 0) {
+                  failureParts.push(`notes=${result.notes.join("; ")}`);
+                }
+
+                failedDetails.push(failureParts.join(" | "));
+                core.error(failureParts.join(" | "));
+              }
+
+              if (index < projects.length - 1) {
+                await sleep(interProjectDelayMs);
               }
             }
 
-            console.log(`\n📈 Summary: ${succeeded} succeeded, ${failed} failed out of ${projects.length} total`);
+            const summary = `${succeeded} succeeded, ${failed} failed, ${restored} restored, ${projects.length} total`;
 
-            // Set outputs for Telegram notification
-            core.setOutput("failed_count", failed);
-            core.setOutput("succeeded_count", succeeded);
-            core.setOutput("total_count", projects.length);
+            core.info(`Summary: ${summary}`);
+
+            core.setOutput("failed_count", String(failed));
+            core.setOutput("succeeded_count", String(succeeded));
+            core.setOutput("restored_count", String(restored));
+            core.setOutput("total_count", String(projects.length));
             core.setOutput("failed_projects", failedProjects.join(", "));
+            core.setOutput("failed_details", failedDetails.join("\n") || "None");
+            core.setOutput("summary", summary);
 
             if (failed > 0) {
-              core.setFailed(`${failed} project(s) failed to respond`);
-            } else {
-              console.log("\n✅ All projects are alive!");
+              core.setFailed(summary);
             }
 
       - name: Notify Telegram on failure
@@ -134,23 +465,27 @@ jobs:
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
-            echo "⚠️  Telegram secrets missing; skipping notification."
+            echo "Telegram secrets missing; skipping notification."
             exit 0
           fi
 
           WORKFLOW_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          FAILED_PROJECTS="${{ steps.ping.outputs.failed_projects }}"
-          FAILED_COUNT="${{ steps.ping.outputs.failed_count }}"
-          TOTAL_COUNT="${{ steps.ping.outputs.total_count }}"
+          SUMMARY="${{ steps.keepalive.outputs.summary }}"
+          FAILED_DETAILS="${{ steps.keepalive.outputs.failed_details }}"
 
-          MSG="❌ Supabase Keep-Alive Failed
+          MSG=$(cat <<EOF
+          Supabase keep-alive failed
 
-          📊 Results: ${FAILED_COUNT}/${TOTAL_COUNT} failed
-          🔴 Failed: ${FAILED_PROJECTS:-Unknown}
+          Results: ${SUMMARY}
 
-          🔗 Repository: ${{ github.repository }}
-          📋 Workflow: ${{ github.workflow }}
-          🔍 Details: ${WORKFLOW_URL}"
+          Failed projects:
+          ${FAILED_DETAILS}
+
+          Repository: ${{ github.repository }}
+          Workflow: ${{ github.workflow }}
+          Details: ${WORKFLOW_URL}
+          EOF
+          )
 
           curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
             -d "chat_id=${CHAT_ID}" \
@@ -164,25 +499,27 @@ jobs:
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           NOTIFY_SUCCESS: ${{ secrets.NOTIFY_SUCCESS }}
         run: |
-          # Only send success notification if NOTIFY_SUCCESS secret is set to "true"
           if [ "$NOTIFY_SUCCESS" != "true" ]; then
-            echo "Success notifications disabled"
+            echo "Success notifications disabled."
             exit 0
           fi
 
           if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
-            echo "⚠️  Telegram secrets missing; skipping notification."
+            echo "Telegram secrets missing; skipping notification."
             exit 0
           fi
 
-          SUCCEEDED_COUNT="${{ steps.ping.outputs.succeeded_count }}"
-          TOTAL_COUNT="${{ steps.ping.outputs.total_count }}"
+          SUMMARY="${{ steps.keepalive.outputs.summary }}"
 
-          MSG="✅ Supabase Keep-Alive Success
+          MSG=$(cat <<EOF
+          Supabase keep-alive succeeded
 
-          📊 All ${TOTAL_COUNT} project(s) are alive!
+          Results: ${SUMMARY}
 
-          🔗 Repository: ${{ github.repository }}"
+          Repository: ${{ github.repository }}
+          Workflow: ${{ github.workflow }}
+          EOF
+          )
 
           curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
             -d "chat_id=${CHAT_ID}" \
